@@ -424,12 +424,18 @@ class NCNN_EXPORT VulkanDevice
 {
 public:
     VulkanDevice(int device_index = get_default_gpu_index());
+    // Wrap an application-owned VkDevice/queue. The caller owns the device and
+    // must keep it alive until this VulkanDevice is destroyed.
+    VulkanDevice(int device_index, VkDevice external_device, VkQueue external_queue, uint32_t external_queue_family_index);
     ~VulkanDevice();
 
     const GpuInfo& info;
 
     VkDevice vkdevice() const;
     bool is_valid() const;
+    uint32_t compute_queue_family_index() const;
+    uint32_t transfer_queue_family_index() const;
+    bool unified_compute_transfer_queue() const;
 
     VkShaderModule compile_shader_module(const uint32_t* spv_data, size_t spv_data_size) const;
 

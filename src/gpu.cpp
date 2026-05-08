@@ -3314,6 +3314,8 @@ public:
 
     // device is valid and sucessfully initialized
     bool valid;
+    bool owns_device;
+    uint32_t external_queue_family_index;
 };
 
 VulkanDevicePrivate::VulkanDevicePrivate(VulkanDevice* _vkdev)
@@ -3324,6 +3326,8 @@ VulkanDevicePrivate::VulkanDevicePrivate(VulkanDevice* _vkdev)
     dummy_allocator = 0;
     pipeline_cache = 0;
     valid = false;
+    owns_device = true;
+    external_queue_family_index = (uint32_t)-1;
     memset(uop_packing, 0, sizeof(uop_packing));
     memset(uop_packing_int8, 0, sizeof(uop_packing_int8));
     memset(uop_packing_bf16, 0, sizeof(uop_packing_bf16));
@@ -3791,6 +3795,72 @@ VulkanDevice::VulkanDevice(int device_index)
     d->valid = true;
 }
 
+VulkanDevice::VulkanDevice(int device_index, VkDevice external_device, VkQueue external_queue, uint32_t external_queue_family_index)
+    : info(get_gpu_info(device_index)), d(new VulkanDevicePrivate(this))
+{
+    try_create_gpu_instance();
+
+    if (!external_device || !external_queue)
+    {
+        NCNN_LOGE("external Vulkan device or queue is null");
+        return;
+    }
+
+    d->device = external_device;
+    d->owns_device = false;
+    d->external_queue_family_index = external_queue_family_index;
+
+    init_device_extension();
+
+    d->free_compute_queue_count = 1;
+    d->free_transfer_queue_count = 1;
+    d->compute_queues.resize(1);
+    d->transfer_queues.resize(1);
+    d->blob_allocators.resize(1);
+    d->staging_allocators.resize(1);
+    d->compute_queues[0] = external_queue;
+    d->transfer_queues[0] = external_queue;
+    d->blob_allocators[0] = new VkBlobAllocator(this);
+    d->staging_allocators[0] = new VkStagingAllocator(this);
+
+    VkSamplerCreateInfo samplerCreateInfo;
+    samplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCreateInfo.pNext = 0;
+    samplerCreateInfo.flags = 0;
+    samplerCreateInfo.magFilter = VK_FILTER_NEAREST;
+    samplerCreateInfo.minFilter = VK_FILTER_NEAREST;
+    samplerCreateInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerCreateInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCreateInfo.mipLodBias = 0.0f;
+    samplerCreateInfo.anisotropyEnable = VK_FALSE;
+    samplerCreateInfo.maxAnisotropy = 1;
+    samplerCreateInfo.compareEnable = VK_FALSE;
+    samplerCreateInfo.compareOp = VK_COMPARE_OP_NEVER;
+    samplerCreateInfo.minLod = 0.0f;
+    samplerCreateInfo.maxLod = 0.0f;
+    samplerCreateInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    samplerCreateInfo.unnormalizedCoordinates = VK_TRUE;
+
+    VkResult ret = vkCreateSampler(d->device, &samplerCreateInfo, 0, &d->texelfetch_sampler);
+    if (ret != VK_SUCCESS)
+    {
+        NCNN_LOGE("external VulkanDevice vkCreateSampler failed %d", ret);
+        return;
+    }
+
+    int cret = d->create_dummy_buffer_image();
+    if (cret != 0)
+    {
+        NCNN_LOGE("external VulkanDevice create_dummy_buffer_image failed %d", cret);
+        return;
+    }
+
+    d->pipeline_cache = new PipelineCache(this);
+    d->valid = true;
+}
+
 VulkanDevice::~VulkanDevice()
 {
     d->destroy_utility_operator();
@@ -3818,7 +3888,7 @@ VulkanDevice::~VulkanDevice()
         delete d->pipeline_cache;
     }
 
-    if (d->device)
+    if (d->device && d->owns_device)
     {
         vkDestroyDevice(d->device, 0);
     }
@@ -3844,6 +3914,21 @@ VkDevice VulkanDevice::vkdevice() const
 bool VulkanDevice::is_valid() const
 {
     return d->valid;
+}
+
+uint32_t VulkanDevice::compute_queue_family_index() const
+{
+    return d->owns_device ? info.compute_queue_family_index() : d->external_queue_family_index;
+}
+
+uint32_t VulkanDevice::transfer_queue_family_index() const
+{
+    return d->owns_device ? info.transfer_queue_family_index() : d->external_queue_family_index;
+}
+
+bool VulkanDevice::unified_compute_transfer_queue() const
+{
+    return d->owns_device ? info.unified_compute_transfer_queue() : true;
 }
 
 VkShaderModule VulkanDevice::compile_shader_module(const uint32_t* spv_data, size_t spv_data_size) const
@@ -4317,19 +4402,21 @@ bool VulkanDevice::is_device_local(uint32_t memory_type_index) const
 
 VkQueue VulkanDevice::acquire_queue(uint32_t queue_family_index) const
 {
-    if (queue_family_index != info.compute_queue_family_index() && queue_family_index != info.transfer_queue_family_index())
+    const uint32_t compute_queue_family = compute_queue_family_index();
+    const uint32_t transfer_queue_family = transfer_queue_family_index();
+    if (queue_family_index != compute_queue_family && queue_family_index != transfer_queue_family)
     {
         NCNN_LOGE("invalid queue_family_index %u", queue_family_index);
         return 0;
     }
 
-    Mutex& queue_lock = queue_family_index == info.compute_queue_family_index() ? d->compute_queue_lock : d->transfer_queue_lock;
+    Mutex& queue_lock = queue_family_index == compute_queue_family ? d->compute_queue_lock : d->transfer_queue_lock;
 
     queue_lock.lock();
 
-    ConditionVariable& queue_condition = queue_family_index == info.compute_queue_family_index() ? d->compute_queue_condition : d->transfer_queue_condition;
+    ConditionVariable& queue_condition = queue_family_index == compute_queue_family ? d->compute_queue_condition : d->transfer_queue_condition;
 
-    int& free_queue_count = queue_family_index == info.compute_queue_family_index() ? d->free_compute_queue_count : d->free_transfer_queue_count;
+    int& free_queue_count = queue_family_index == compute_queue_family ? d->free_compute_queue_count : d->free_transfer_queue_count;
 
     while (free_queue_count == 0)
     {
@@ -4337,7 +4424,7 @@ VkQueue VulkanDevice::acquire_queue(uint32_t queue_family_index) const
         queue_condition.wait(queue_lock);
     }
 
-    std::vector<VkQueue>& queues = queue_family_index == info.compute_queue_family_index() ? d->compute_queues : d->transfer_queues;
+    std::vector<VkQueue>& queues = queue_family_index == compute_queue_family ? d->compute_queues : d->transfer_queues;
 
     VkQueue queue = 0;
     for (size_t i = 0; i < queues.size(); i++)
@@ -4366,21 +4453,23 @@ VkQueue VulkanDevice::acquire_queue(uint32_t queue_family_index) const
 
 void VulkanDevice::reclaim_queue(uint32_t queue_family_index, VkQueue queue) const
 {
-    if (queue_family_index != info.compute_queue_family_index() && queue_family_index != info.transfer_queue_family_index())
+    const uint32_t compute_queue_family = compute_queue_family_index();
+    const uint32_t transfer_queue_family = transfer_queue_family_index();
+    if (queue_family_index != compute_queue_family && queue_family_index != transfer_queue_family)
     {
         NCNN_LOGE("invalid queue_family_index %u", queue_family_index);
         return;
     }
 
-    Mutex& queue_lock = queue_family_index == info.compute_queue_family_index() ? d->compute_queue_lock : d->transfer_queue_lock;
+    Mutex& queue_lock = queue_family_index == compute_queue_family ? d->compute_queue_lock : d->transfer_queue_lock;
 
     queue_lock.lock();
 
-    ConditionVariable& queue_condition = queue_family_index == info.compute_queue_family_index() ? d->compute_queue_condition : d->transfer_queue_condition;
+    ConditionVariable& queue_condition = queue_family_index == compute_queue_family ? d->compute_queue_condition : d->transfer_queue_condition;
 
-    int& free_queue_count = queue_family_index == info.compute_queue_family_index() ? d->free_compute_queue_count : d->free_transfer_queue_count;
+    int& free_queue_count = queue_family_index == compute_queue_family ? d->free_compute_queue_count : d->free_transfer_queue_count;
 
-    std::vector<VkQueue>& queues = queue_family_index == info.compute_queue_family_index() ? d->compute_queues : d->transfer_queues;
+    std::vector<VkQueue>& queues = queue_family_index == compute_queue_family ? d->compute_queues : d->transfer_queues;
 
     size_t i = 0;
     for (; i < queues.size(); i++)
@@ -4646,6 +4735,10 @@ int VulkanDevice::init_device_extension()
     {
         vkBindBufferMemory2KHR = (PFN_vkBindBufferMemory2KHR)vkGetDeviceProcAddr(d->device, "vkBindBufferMemory2KHR");
         vkBindImageMemory2KHR = (PFN_vkBindImageMemory2KHR)vkGetDeviceProcAddr(d->device, "vkBindImageMemory2KHR");
+        if (!vkBindBufferMemory2KHR)
+            vkBindBufferMemory2KHR = (PFN_vkBindBufferMemory2KHR)vkGetDeviceProcAddr(d->device, "vkBindBufferMemory2");
+        if (!vkBindImageMemory2KHR)
+            vkBindImageMemory2KHR = (PFN_vkBindImageMemory2KHR)vkGetDeviceProcAddr(d->device, "vkBindImageMemory2");
     }
 
     if (info.support_VK_KHR_buffer_device_address())
@@ -4660,22 +4753,36 @@ int VulkanDevice::init_device_extension()
         vkCreateDescriptorUpdateTemplateKHR = (PFN_vkCreateDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(d->device, "vkCreateDescriptorUpdateTemplateKHR");
         vkDestroyDescriptorUpdateTemplateKHR = (PFN_vkDestroyDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(d->device, "vkDestroyDescriptorUpdateTemplateKHR");
         vkUpdateDescriptorSetWithTemplateKHR = (PFN_vkUpdateDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(d->device, "vkUpdateDescriptorSetWithTemplateKHR");
+        if (!vkCreateDescriptorUpdateTemplateKHR)
+            vkCreateDescriptorUpdateTemplateKHR = (PFN_vkCreateDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(d->device, "vkCreateDescriptorUpdateTemplate");
+        if (!vkDestroyDescriptorUpdateTemplateKHR)
+            vkDestroyDescriptorUpdateTemplateKHR = (PFN_vkDestroyDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(d->device, "vkDestroyDescriptorUpdateTemplate");
+        if (!vkUpdateDescriptorSetWithTemplateKHR)
+            vkUpdateDescriptorSetWithTemplateKHR = (PFN_vkUpdateDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(d->device, "vkUpdateDescriptorSetWithTemplate");
     }
 
     if (info.support_VK_KHR_get_memory_requirements2())
     {
         vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetImageMemoryRequirements2KHR");
         vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetBufferMemoryRequirements2KHR");
+        if (!vkGetImageMemoryRequirements2KHR)
+            vkGetImageMemoryRequirements2KHR = (PFN_vkGetImageMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetImageMemoryRequirements2");
+        if (!vkGetBufferMemoryRequirements2KHR)
+            vkGetBufferMemoryRequirements2KHR = (PFN_vkGetBufferMemoryRequirements2KHR)vkGetDeviceProcAddr(d->device, "vkGetBufferMemoryRequirements2");
     }
 
     if (info.support_VK_KHR_maintenance1())
     {
         vkTrimCommandPoolKHR = (PFN_vkTrimCommandPoolKHR)vkGetDeviceProcAddr(d->device, "vkTrimCommandPoolKHR");
+        if (!vkTrimCommandPoolKHR)
+            vkTrimCommandPoolKHR = (PFN_vkTrimCommandPoolKHR)vkGetDeviceProcAddr(d->device, "vkTrimCommandPool");
     }
 
     if (info.support_VK_KHR_maintenance3())
     {
         vkGetDescriptorSetLayoutSupportKHR = (PFN_vkGetDescriptorSetLayoutSupportKHR)vkGetDeviceProcAddr(d->device, "vkGetDescriptorSetLayoutSupportKHR");
+        if (!vkGetDescriptorSetLayoutSupportKHR)
+            vkGetDescriptorSetLayoutSupportKHR = (PFN_vkGetDescriptorSetLayoutSupportKHR)vkGetDeviceProcAddr(d->device, "vkGetDescriptorSetLayoutSupport");
     }
 
     if (info.support_VK_KHR_push_descriptor())
@@ -4683,6 +4790,8 @@ int VulkanDevice::init_device_extension()
         if (info.support_VK_KHR_descriptor_update_template())
         {
             vkCmdPushDescriptorSetWithTemplateKHR = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(d->device, "vkCmdPushDescriptorSetWithTemplateKHR");
+            if (!vkCmdPushDescriptorSetWithTemplateKHR)
+                vkCmdPushDescriptorSetWithTemplateKHR = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(d->device, "vkCmdPushDescriptorSetWithTemplate");
         }
 
         vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(d->device, "vkCmdPushDescriptorSetKHR");

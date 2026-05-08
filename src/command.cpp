@@ -260,7 +260,7 @@ int VkComputePrivate::init()
         commandPoolCreateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         commandPoolCreateInfo.pNext = 0;
         commandPoolCreateInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        commandPoolCreateInfo.queueFamilyIndex = vkdev->info.compute_queue_family_index();
+        commandPoolCreateInfo.queueFamilyIndex = vkdev->compute_queue_family_index();
 
         VkResult ret = vkCreateCommandPool(vkdev->vkdevice(), &commandPoolCreateInfo, 0, &compute_command_pool);
         if (ret != VK_SUCCESS)
@@ -1929,7 +1929,7 @@ int VkCompute::submit_and_wait()
     }
 
     // acquire queue and reclaim on return
-    VkQueue compute_queue = vkdev->acquire_queue(vkdev->info.compute_queue_family_index());
+    VkQueue compute_queue = vkdev->acquire_queue(vkdev->compute_queue_family_index());
     if (compute_queue == 0)
     {
         NCNN_LOGE("out of compute queue");
@@ -1953,12 +1953,12 @@ int VkCompute::submit_and_wait()
         if (ret != VK_SUCCESS)
         {
             NCNN_LOGE("vkQueueSubmit failed %d", ret);
-            vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+            vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
             return -1;
         }
     }
 
-    vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+    vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
 
     // wait
     {
@@ -2345,7 +2345,7 @@ VkTransferPrivate::~VkTransferPrivate()
     vkFreeCommandBuffers(vkdev->vkdevice(), compute_command_pool, 1, &compute_command_buffer);
     vkDestroyCommandPool(vkdev->vkdevice(), compute_command_pool, 0);
 
-    if (!vkdev->info.unified_compute_transfer_queue())
+    if (!vkdev->unified_compute_transfer_queue())
     {
         vkDestroyFence(vkdev->vkdevice(), upload_command_fence, 0);
 
@@ -2364,7 +2364,7 @@ int VkTransferPrivate::init()
         commandPoolCreateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         commandPoolCreateInfo.pNext = 0;
         commandPoolCreateInfo.flags = 0;
-        commandPoolCreateInfo.queueFamilyIndex = vkdev->info.compute_queue_family_index();
+        commandPoolCreateInfo.queueFamilyIndex = vkdev->compute_queue_family_index();
 
         VkResult ret = vkCreateCommandPool(vkdev->vkdevice(), &commandPoolCreateInfo, 0, &compute_command_pool);
         if (ret != VK_SUCCESS)
@@ -2406,7 +2406,7 @@ int VkTransferPrivate::init()
         }
     }
 
-    if (!vkdev->info.unified_compute_transfer_queue())
+    if (!vkdev->unified_compute_transfer_queue())
     {
         // transfer_command_pool
         {
@@ -2414,7 +2414,7 @@ int VkTransferPrivate::init()
             commandPoolCreateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
             commandPoolCreateInfo.pNext = 0;
             commandPoolCreateInfo.flags = 0;
-            commandPoolCreateInfo.queueFamilyIndex = vkdev->info.transfer_queue_family_index();
+            commandPoolCreateInfo.queueFamilyIndex = vkdev->transfer_queue_family_index();
 
             VkResult ret = vkCreateCommandPool(vkdev->vkdevice(), &commandPoolCreateInfo, 0, &transfer_command_pool);
             if (ret != VK_SUCCESS)
@@ -2494,7 +2494,7 @@ int VkTransferPrivate::begin_command_buffer()
         }
     }
 
-    if (!vkdev->info.unified_compute_transfer_queue())
+    if (!vkdev->unified_compute_transfer_queue())
     {
         {
             VkCommandBufferBeginInfo commandBufferBeginInfo;
@@ -2526,7 +2526,7 @@ int VkTransferPrivate::end_command_buffer()
         }
     }
 
-    if (!vkdev->info.unified_compute_transfer_queue())
+    if (!vkdev->unified_compute_transfer_queue())
     {
         {
             VkResult ret = vkEndCommandBuffer(upload_command_buffer);
@@ -2631,7 +2631,7 @@ void VkTransfer::record_upload(const Mat& src, VkMat& dst, const Option& opt, bo
     dst_staging.allocator->flush(dst_staging.data);
 
     VkCommandBuffer command_buffer;
-    if (vkdev->info.unified_compute_transfer_queue())
+    if (vkdev->unified_compute_transfer_queue())
     {
         command_buffer = d->compute_command_buffer;
     }
@@ -2669,7 +2669,7 @@ void VkTransfer::record_upload(const Mat& src, VkMat& dst, const Option& opt, bo
         vkCmdCopyBuffer(command_buffer, dst_staging.buffer(), dst.buffer(), 1, &region);
     }
 
-    if (vkdev->info.unified_compute_transfer_queue())
+    if (vkdev->unified_compute_transfer_queue())
     {
         // barrier device transfer-write @ compute to shader-read @ compute
         {
@@ -2701,8 +2701,8 @@ void VkTransfer::record_upload(const Mat& src, VkMat& dst, const Option& opt, bo
             barrier.pNext = 0;
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier.dstAccessMask = 0;
-            barrier.srcQueueFamilyIndex = vkdev->info.transfer_queue_family_index();
-            barrier.dstQueueFamilyIndex = vkdev->info.compute_queue_family_index();
+            barrier.srcQueueFamilyIndex = vkdev->transfer_queue_family_index();
+            barrier.dstQueueFamilyIndex = vkdev->compute_queue_family_index();
             barrier.buffer = dst.buffer();
             barrier.offset = dst.buffer_offset();
             barrier.size = dst.buffer_capacity();
@@ -2720,8 +2720,8 @@ void VkTransfer::record_upload(const Mat& src, VkMat& dst, const Option& opt, bo
             barrier.pNext = 0;
             barrier.srcAccessMask = 0;
             barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            barrier.srcQueueFamilyIndex = vkdev->info.transfer_queue_family_index();
-            barrier.dstQueueFamilyIndex = vkdev->info.compute_queue_family_index();
+            barrier.srcQueueFamilyIndex = vkdev->transfer_queue_family_index();
+            barrier.dstQueueFamilyIndex = vkdev->compute_queue_family_index();
             barrier.buffer = dst.buffer();
             barrier.offset = dst.buffer_offset();
             barrier.size = dst.buffer_capacity();
@@ -2750,14 +2750,14 @@ int VkTransfer::submit_and_wait()
         d->end_command_buffer();
     }
 
-    VkQueue compute_queue = vkdev->acquire_queue(vkdev->info.compute_queue_family_index());
+    VkQueue compute_queue = vkdev->acquire_queue(vkdev->compute_queue_family_index());
     if (compute_queue == 0)
     {
         NCNN_LOGE("out of compute queue");
         return -1;
     }
 
-    if (vkdev->info.unified_compute_transfer_queue())
+    if (vkdev->unified_compute_transfer_queue())
     {
         // submit compute
         {
@@ -2776,18 +2776,18 @@ int VkTransfer::submit_and_wait()
             if (ret != VK_SUCCESS)
             {
                 NCNN_LOGE("vkQueueSubmit failed %d", ret);
-                vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+                vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
                 return -1;
             }
         }
     }
     else
     {
-        VkQueue transfer_queue = vkdev->acquire_queue(vkdev->info.transfer_queue_family_index());
+        VkQueue transfer_queue = vkdev->acquire_queue(vkdev->transfer_queue_family_index());
         if (transfer_queue == 0)
         {
             NCNN_LOGE("out of transfer queue");
-            vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+            vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
             return -1;
         }
 
@@ -2808,8 +2808,8 @@ int VkTransfer::submit_and_wait()
             if (ret != VK_SUCCESS)
             {
                 NCNN_LOGE("vkQueueSubmit failed %d", ret);
-                vkdev->reclaim_queue(vkdev->info.transfer_queue_family_index(), transfer_queue);
-                vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+                vkdev->reclaim_queue(vkdev->transfer_queue_family_index(), transfer_queue);
+                vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
                 return -1;
             }
         }
@@ -2831,19 +2831,19 @@ int VkTransfer::submit_and_wait()
             if (ret != VK_SUCCESS)
             {
                 NCNN_LOGE("vkQueueSubmit failed %d", ret);
-                vkdev->reclaim_queue(vkdev->info.transfer_queue_family_index(), transfer_queue);
-                vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+                vkdev->reclaim_queue(vkdev->transfer_queue_family_index(), transfer_queue);
+                vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
                 return -1;
             }
         }
 
-        vkdev->reclaim_queue(vkdev->info.transfer_queue_family_index(), transfer_queue);
+        vkdev->reclaim_queue(vkdev->transfer_queue_family_index(), transfer_queue);
     }
 
-    vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
+    vkdev->reclaim_queue(vkdev->compute_queue_family_index(), compute_queue);
 
     // wait
-    if (vkdev->info.unified_compute_transfer_queue())
+    if (vkdev->unified_compute_transfer_queue())
     {
         VkResult ret = vkWaitForFences(vkdev->vkdevice(), 1, &d->compute_command_fence, VK_TRUE, (uint64_t)-1);
         if (ret != VK_SUCCESS)
@@ -2893,7 +2893,7 @@ int VkTransfer::reset()
         }
     }
 
-    if (!vkdev->info.unified_compute_transfer_queue())
+    if (!vkdev->unified_compute_transfer_queue())
     {
         {
             VkResult ret = vkResetCommandBuffer(d->upload_command_buffer, 0);
