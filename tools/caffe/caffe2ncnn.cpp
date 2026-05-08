@@ -17,8 +17,139 @@
 #include <limits>
 #include <map>
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include <vector>
 #include <set>
 #include <stdio.h>
+
+
+static float fp16_to_fp32(uint16_t h)
+{
+    const uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+    const uint32_t exp = (h >> 10) & 0x1f;
+    const uint32_t mant = h & 0x03ff;
+    uint32_t bits;
+
+    if (exp == 0)
+    {
+        if (mant == 0)
+        {
+            bits = sign;
+        }
+        else
+        {
+            uint32_t m = mant;
+            uint32_t e = 0;
+            while ((m & 0x0400) == 0)
+            {
+                m <<= 1;
+                e++;
+            }
+            m &= 0x03ff;
+            bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (m << 13);
+        }
+    }
+    else if (exp == 31)
+    {
+        bits = sign | 0x7f800000u | (mant << 13);
+    }
+    else
+    {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static int blob_data_size(const caffe::BlobProto& blob)
+{
+    if (blob.data_size() != 0)
+        return blob.data_size();
+    if (blob.double_data_size() != 0)
+        return blob.double_data_size();
+    if (!blob.has_raw_data())
+        return 0;
+
+    const std::string& raw = blob.raw_data();
+    if (!blob.has_raw_data_type() || blob.raw_data_type() == caffe::FLOAT16)
+        return (int)(raw.size() / sizeof(uint16_t));
+    if (blob.raw_data_type() == caffe::FLOAT)
+        return (int)(raw.size() / sizeof(float));
+    if (blob.raw_data_type() == caffe::DOUBLE)
+        return (int)(raw.size() / sizeof(double));
+    return 0;
+}
+
+static std::vector<float> blob_data_float(const caffe::BlobProto& blob)
+{
+    std::vector<float> out;
+
+    if (blob.data_size() != 0)
+    {
+        out.assign(blob.data().begin(), blob.data().end());
+        return out;
+    }
+    if (blob.double_data_size() != 0)
+    {
+        out.reserve(blob.double_data_size());
+        for (int i = 0; i < blob.double_data_size(); i++)
+            out.push_back((float)blob.double_data(i));
+        return out;
+    }
+    if (!blob.has_raw_data())
+        return out;
+
+    const std::string& raw = blob.raw_data();
+    if (!blob.has_raw_data_type() || blob.raw_data_type() == caffe::FLOAT16)
+    {
+        const size_t count = raw.size() / sizeof(uint16_t);
+        out.resize(count);
+        for (size_t i = 0; i < count; i++)
+        {
+            uint16_t v;
+            memcpy(&v, raw.data() + i * sizeof(uint16_t), sizeof(v));
+            out[i] = fp16_to_fp32(v);
+        }
+        return out;
+    }
+    if (blob.raw_data_type() == caffe::FLOAT)
+    {
+        const size_t count = raw.size() / sizeof(float);
+        out.resize(count);
+        memcpy(out.data(), raw.data(), count * sizeof(float));
+        return out;
+    }
+    if (blob.raw_data_type() == caffe::DOUBLE)
+    {
+        const size_t count = raw.size() / sizeof(double);
+        out.resize(count);
+        for (size_t i = 0; i < count; i++)
+        {
+            double v;
+            memcpy(&v, raw.data() + i * sizeof(double), sizeof(v));
+            out[i] = (float)v;
+        }
+        return out;
+    }
+
+    return out;
+}
+
+static float blob_data_at(const caffe::BlobProto& blob, int index)
+{
+    std::vector<float> data = blob_data_float(blob);
+    return index >= 0 && index < (int)data.size() ? data[index] : 0.f;
+}
+
+static void fwrite_blob_data(FILE* fp, const caffe::BlobProto& blob)
+{
+    std::vector<float> data = blob_data_float(blob);
+    if (!data.empty())
+        fwrite(data.data(), sizeof(float), data.size(), fp);
+}
 
 static bool read_proto_from_text(const char* filepath, google::protobuf::Message* message)
 {
@@ -281,42 +412,42 @@ int main(int argc, char** argv)
 
             const caffe::BlobProto& mean_blob = binlayer.blobs(0);
             const caffe::BlobProto& var_blob = binlayer.blobs(1);
-            fprintf(pp, " 0=%d", (int)mean_blob.data_size());
+            fprintf(pp, " 0=%d", (int)blob_data_size(mean_blob));
 
             const caffe::BatchNormParameter& batch_norm_param = layer.batch_norm_param();
             float eps = batch_norm_param.eps();
 
-            std::vector<float> ones(mean_blob.data_size(), 1.f);
+            std::vector<float> ones(blob_data_size(mean_blob), 1.f);
             fwrite(ones.data(), sizeof(float), ones.size(), bp); // slope
 
             if (binlayer.blobs_size() < 3)
             {
-                fwrite(mean_blob.data().data(), sizeof(float), mean_blob.data_size(), bp);
+                fwrite_blob_data(bp, mean_blob);
                 float tmp;
-                for (int j = 0; j < var_blob.data_size(); j++)
+                for (int j = 0; j < blob_data_size(var_blob); j++)
                 {
-                    tmp = var_blob.data().data()[j] + eps;
+                    tmp = blob_data_at(var_blob, j) + eps;
                     fwrite(&tmp, sizeof(float), 1, bp);
                 }
             }
             else
             {
-                float scale_factor = binlayer.blobs(2).data().data()[0] == 0 ? 0 : 1 / binlayer.blobs(2).data().data()[0];
+                float scale_factor = blob_data_at(binlayer.blobs(2), 0) == 0 ? 0 : 1 / blob_data_at(binlayer.blobs(2), 0);
                 // premultiply scale_factor to mean and variance
                 float tmp;
-                for (int j = 0; j < mean_blob.data_size(); j++)
+                for (int j = 0; j < blob_data_size(mean_blob); j++)
                 {
-                    tmp = mean_blob.data().data()[j] * scale_factor;
+                    tmp = blob_data_at(mean_blob, j) * scale_factor;
                     fwrite(&tmp, sizeof(float), 1, bp);
                 }
-                for (int j = 0; j < var_blob.data_size(); j++)
+                for (int j = 0; j < blob_data_size(var_blob); j++)
                 {
-                    tmp = var_blob.data().data()[j] * scale_factor + eps;
+                    tmp = blob_data_at(var_blob, j) * scale_factor + eps;
                     fwrite(&tmp, sizeof(float), 1, bp);
                 }
             }
 
-            std::vector<float> zeros(mean_blob.data_size(), 0.f);
+            std::vector<float> zeros(blob_data_size(mean_blob), 0.f);
             fwrite(zeros.data(), sizeof(float), zeros.size(), bp); // bias
         }
         else if (layer.type() == "BN")
@@ -325,11 +456,11 @@ int main(int argc, char** argv)
 
             const caffe::BlobProto& scale_blob = binlayer.blobs(0);
             const caffe::BlobProto& shift_blob = binlayer.blobs(1);
-            fprintf(pp, " 0=%d", (int)scale_blob.data_size());
+            fprintf(pp, " 0=%d", (int)blob_data_size(scale_blob));
             fprintf(pp, " 1=1");
 
-            fwrite(scale_blob.data().data(), sizeof(float), scale_blob.data_size(), bp);
-            fwrite(shift_blob.data().data(), sizeof(float), shift_blob.data_size(), bp);
+            fwrite_blob_data(bp, scale_blob);
+            fwrite_blob_data(bp, shift_blob);
         }
         else if (layer.type() == "Concat")
         {
@@ -373,7 +504,7 @@ int main(int argc, char** argv)
                 fprintf(pp, " 4=%d", convolution_param.pad_size() != 0 ? convolution_param.pad(0) : 0);
             }
             fprintf(pp, " 5=%d", convolution_param.bias_term());
-            fprintf(pp, " 6=%d", weight_blob.data_size());
+            fprintf(pp, " 6=%d", blob_data_size(weight_blob));
 
             int num_group = 1;
             if (layer.type() == "ConvolutionDepthwise" || layer.type() == "DepthwiseConvolution")
@@ -402,12 +533,12 @@ int main(int argc, char** argv)
                     fwrite(&quantize_tag, sizeof(int), 1, bp);
 
                     // write original data
-                    fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                    fwrite_blob_data(bp, blob);
                 }
                 else
                 {
                     // write original data
-                    fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                    fwrite_blob_data(bp, blob);
                 }
             }
         }
@@ -488,7 +619,7 @@ int main(int argc, char** argv)
                 fprintf(pp, " 4=%d", convolution_param.pad_size() != 0 ? convolution_param.pad(0) : 0);
             }
             fprintf(pp, " 5=%d", convolution_param.bias_term());
-            fprintf(pp, " 6=%d", weight_blob.data_size());
+            fprintf(pp, " 6=%d", blob_data_size(weight_blob));
 
             int group = convolution_param.group();
             if (group != 1)
@@ -512,8 +643,9 @@ int main(int argc, char** argv)
             {
                 // reorder weight from inch-outch to outch-inch
                 int num_output = convolution_param.num_output() / group;
-                int num_input = weight_blob.data_size() / maxk / num_output / group;
-                const float* weight_data_ptr = weight_blob.data().data() + g * maxk * num_output * num_input;
+                int num_input = blob_data_size(weight_blob) / maxk / num_output / group;
+                std::vector<float> weight_data = blob_data_float(weight_blob);
+                const float* weight_data_ptr = weight_data.data() + g * maxk * num_output * num_input;
                 for (int k = 0; k < num_output; k++)
                 {
                     for (int j = 0; j < num_input; j++)
@@ -526,7 +658,7 @@ int main(int argc, char** argv)
             for (int j = 1; j < binlayer.blobs_size(); j++)
             {
                 const caffe::BlobProto& blob = binlayer.blobs(j);
-                fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                fwrite_blob_data(bp, blob);
             }
         }
         else if (layer.type() == "DetectionOutput")
@@ -573,7 +705,7 @@ int main(int argc, char** argv)
             fprintf(pp, " 0=%d", embed_param.num_output());
             fprintf(pp, " 1=%d", embed_param.input_dim());
             fprintf(pp, " 2=%d", embed_param.bias_term());
-            fprintf(pp, " 3=%d", weight_blob.data_size());
+            fprintf(pp, " 3=%d", blob_data_size(weight_blob));
 
             for (int j = 0; j < binlayer.blobs_size(); j++)
             {
@@ -585,7 +717,7 @@ int main(int argc, char** argv)
                     fwrite(&quantize_tag, sizeof(int), 1, bp);
 
                 // write original data
-                fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                fwrite_blob_data(bp, blob);
             }
         }
         else if (layer.type() == "InnerProduct")
@@ -596,7 +728,7 @@ int main(int argc, char** argv)
             const caffe::InnerProductParameter& inner_product_param = layer.inner_product_param();
             fprintf(pp, " 0=%d", inner_product_param.num_output());
             fprintf(pp, " 1=%d", inner_product_param.bias_term());
-            fprintf(pp, " 2=%d", weight_blob.data_size());
+            fprintf(pp, " 2=%d", blob_data_size(weight_blob));
 
             for (int j = 0; j < binlayer.blobs_size(); j++)
             {
@@ -610,12 +742,12 @@ int main(int argc, char** argv)
                     fwrite(&quantize_tag, sizeof(int), 1, bp);
 
                     // write original data
-                    fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                    fwrite_blob_data(bp, blob);
                 }
                 else
                 {
                     // write original data
-                    fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                    fwrite_blob_data(bp, blob);
                 }
             }
         }
@@ -663,7 +795,7 @@ int main(int argc, char** argv)
             const caffe::BlobProto& weight_blob = binlayer.blobs(0);
             const caffe::RecurrentParameter& recurrent_param = layer.recurrent_param();
             fprintf(pp, " 0=%d", recurrent_param.num_output());
-            fprintf(pp, " 1=%d", weight_blob.data_size());
+            fprintf(pp, " 1=%d", blob_data_size(weight_blob));
 
             for (int j = 0; j < binlayer.blobs_size(); j++)
             {
@@ -674,7 +806,7 @@ int main(int argc, char** argv)
                 fwrite(&quantize_tag, sizeof(int), 1, bp);
 
                 // write original data
-                fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                fwrite_blob_data(bp, blob);
             }
         }
         else if (layer.type() == "MemoryData")
@@ -699,9 +831,9 @@ int main(int argc, char** argv)
             fprintf(pp, " 0=%d", norm_param.across_spatial());
             fprintf(pp, " 1=%d", norm_param.channel_shared());
             fprintf(pp, " 2=%e", norm_param.eps());
-            fprintf(pp, " 3=%d", scale_blob.data_size());
+            fprintf(pp, " 3=%d", blob_data_size(scale_blob));
 
-            fwrite(scale_blob.data().data(), sizeof(float), scale_blob.data_size(), bp);
+            fwrite_blob_data(bp, scale_blob);
         }
         else if (layer.type() == "Permute")
         {
@@ -809,8 +941,8 @@ int main(int argc, char** argv)
         {
             const caffe::LayerParameter& binlayer = net.layer(netidx);
             const caffe::BlobProto& slope_blob = binlayer.blobs(0);
-            fprintf(pp, " 0=%d", slope_blob.data_size());
-            fwrite(slope_blob.data().data(), sizeof(float), slope_blob.data_size(), bp);
+            fprintf(pp, " 0=%d", blob_data_size(slope_blob));
+            fwrite_blob_data(bp, slope_blob);
         }
         else if (layer.type() == "PriorBox")
         {
@@ -1002,7 +1134,7 @@ int main(int argc, char** argv)
             if (scale_weight)
             {
                 const caffe::BlobProto& weight_blob = binlayer.blobs(0);
-                fprintf(pp, " 0=%d", int(weight_blob.data_size()));
+                fprintf(pp, " 0=%d", int(blob_data_size(weight_blob)));
             }
             else
             {
@@ -1014,7 +1146,7 @@ int main(int argc, char** argv)
             for (int j = 0; j < binlayer.blobs_size(); j++)
             {
                 const caffe::BlobProto& blob = binlayer.blobs(j);
-                fwrite(blob.data().data(), sizeof(float), blob.data_size(), bp);
+                fwrite_blob_data(bp, blob);
             }
         }
         else if (layer.type() == "ShuffleChannel")
